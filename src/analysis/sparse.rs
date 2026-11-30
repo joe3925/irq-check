@@ -135,6 +135,7 @@ pub(super) struct Solver<'a, 'tcx> {
     condition_origin: Option<Arc<control::ConditionKey>>,
     pub cache_limit: usize,
     pub cache_pool: Option<(&'a std::sync::atomic::AtomicUsize, usize)>,
+    pub refine_returning_exclusions: bool,
     pub budget: QueryBudget,
     pub exported: &'a HashMap<String, Instance<'tcx>>,
     pub discovery_roots: Vec<Instance<'tcx>>,
@@ -163,6 +164,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
             indexes: HashMap::new(), frame_depth: Vec::new(),
             cache_limit: 1024 * 1024 * 1024,
             cache_pool: None,
+            refine_returning_exclusions: false,
             alias_object: None, refinement_origin: None, condition_origin: None,
             budget: QueryBudget { steps: 0, limit: 0, scratch: 0, refinement_limit: None, limit_usage: None },
             discovery_roots: Vec::new(), readonly: HashMap::new(),
@@ -232,6 +234,11 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
             !contexts.is_empty() && contexts.iter().all(|context|
                 self.facts.context_bindings.get(&(*context, location)).is_some_and(|targets|
                     !targets.is_empty() && targets.iter().all(|(_, target)| self.facts.safe_contexts.contains(target)))))
+    }
+
+    fn return_exclusion(&self, instance: Instance<'tcx>) -> bool {
+        if self.refine_returning_exclusions { self.facts.full_exclusions.contains(&instance) }
+        else { self.facts.exclusions.contains(&instance) }
     }
 
     pub fn index(&mut self, frame: usize) -> Result<Arc<BodyIndex<'tcx>>, QueryStop> {
@@ -2606,7 +2613,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                     if optional {
                         self.controls.proving_assertion = true;
                         let allowance = irq_check_rupta::limits::configuration().expect("validated analysis limits").scalar_steps;
-                        let allowance = if self.facts.exclusions.contains(&self.frames[point.frame].instance) {
+                        let allowance = if self.return_exclusion(self.frames[point.frame].instance) {
                             allowance
                         } else { allowance.min(4096) };
                         let allowance = allowance.min(self.budget.limit.saturating_sub(self.budget.steps) / 2);

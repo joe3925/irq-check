@@ -197,8 +197,41 @@ impl<'tcx> Analysis<'tcx> {
         let root_cpu = crate::reporting::cpu_seconds();
         let results: Vec<_> = rustc_data_structures::sync::par_map(groups.into_iter().enumerate(), |(worker, (_, roots))| {
             let instances: Vec<_> = roots.iter().map(|&(_, instance)| instance).collect();
-            let result = Self::check_roots(tcx, trust, &exported, &candidates, &binding_independent, &diagnostic_independent,
-                &facts, &discovery_roots, &forbidden_distance, &instances, &active_workers, None);
+            let refine_immediately = facts.full_exclusions.len() <= 64;
+            let mut result = Self::check_roots(tcx, trust, &exported, &candidates, &binding_independent, &diagnostic_independent,
+                &facts, &discovery_roots, &forbidden_distance, &instances, &active_workers, refine_immediately, None);
+            let mut refine = false;
+            if !refine_immediately && !result.incomplete && facts.full_exclusions != facts.exclusions {
+                let mut pending: Vec<_> = result.roots.values().map(|&root| (root, false, true, false)).collect();
+                let mut visited = HashSet::new();
+                while let Some(visit @ (current, permission, path_proven, trusted)) = pending.pop() {
+                    if !irq_check_rupta::limits::checkpoint() {
+                        result.incomplete = true;
+                        result.limit_detail = irq_check_rupta::limits::stop_reason().unwrap_or("analysis stopped").into();
+                        break;
+                    }
+                    if !visited.insert(visit) { continue; }
+                    if crate::forbidden(tcx, current.instance).is_some() && (path_proven || !permission && !trusted) {
+                        refine = true;
+                        break;
+                    }
+                    for edge in result.graph.get(&current).into_iter().flatten().filter(|edge| !edge.candidate) {
+                        let permission = permission || edge.allow_incomplete && edge.site.is_some();
+                        if let Some(target) = edge.target {
+                            pending.push((target, permission, path_proven && edge.path_proven, edge.trusted && edge.site.is_some()));
+                        } else if !edge.trusted && !permission { refine = true; break; }
+                    }
+                    if refine { break; }
+                }
+            }
+            if refine {
+                if crate::reporting::configuration().stats {
+                    eprintln!("irq-check: refining returning exclusions worker={worker} roots={}", instances.len());
+                }
+                drop(result);
+                result = Self::check_roots(tcx, trust, &exported, &candidates, &binding_independent, &diagnostic_independent,
+                    &facts, &discovery_roots, &forbidden_distance, &instances, &active_workers, true, None);
+            }
             active_workers.fetch_sub(1, Ordering::Relaxed);
             (worker, result)
         });
@@ -250,6 +283,7 @@ impl<'tcx> Analysis<'tcx> {
         forbidden_distance: &HashMap<Instance<'tcx>, usize>,
         roots: &[Instance<'tcx>],
         active_workers: &AtomicUsize,
+        refine_returning_exclusions: bool,
         witness_value: Option<u128>,
     ) -> Self {
         let scalar_witness = witness_value.is_some();
@@ -262,6 +296,7 @@ impl<'tcx> Analysis<'tcx> {
         };
         let limits = irq_check_rupta::limits::configuration().expect("validated analysis limits");
         let mut solver = Solver::new(tcx, trust, exported, facts);
+        solver.refine_returning_exclusions = refine_returning_exclusions;
         solver.discovery_roots = discovery_roots.to_vec();
         solver.cache_pool = Some((active_workers, if scalar_witness { crate::worker_limit().min(2) } else { 1 }));
         solver.begin_query(0);
@@ -287,7 +322,7 @@ impl<'tcx> Analysis<'tcx> {
         }) {
             let witnesses: Vec<_> = rustc_data_structures::sync::par_map([0, 1], |value|
                 Self::check_roots(tcx, trust, exported, candidates, binding_independent, diagnostic_independent, facts,
-                    discovery_roots, forbidden_distance, roots, active_workers, Some(value)));
+                    discovery_roots, forbidden_distance, roots, active_workers, refine_returning_exclusions, Some(value)));
             if let Some(reason) = irq_check_rupta::limits::stop_reason() {
                 output.incomplete = true;
                 output.limit_detail = reason.into();
@@ -437,6 +472,9 @@ impl<'tcx> Analysis<'tcx> {
                     query.pending
                 } else {
                     queries += 1;
+                    if crate::reporting::configuration().stats && queries % 10000 == 0 {
+                        eprintln!("irq-check: IRQ progress root={} queries={queries} transfers={transfers} revisions={} returning_exclusions={refine_returning_exclusions}", roots[0], solver.flow.generation);
+                    }
                     let indexes = inherited.iter().filter_map(|(frame, guard)| guard.index.map(|local| {
                         ((Point { frame: *frame, location: guard.branch }, local), guard.successor.as_usize() as u128)
                     })).collect();

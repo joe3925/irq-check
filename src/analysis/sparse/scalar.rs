@@ -515,6 +515,13 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                                     for (original, mut context) in targets {
                                         let Some(target) = self.linked_target(original) else { result = Fact::Unknown; targets_safe = false; break; };
                                         if target != original { context = None; }
+                                        if irq && result_ty.is_bool()
+                                            && let Some(value) = crate::irq_bool(self.tcx, target)
+                                        {
+                                            targets_safe &= self.facts.safe.contains(&target);
+                                            result = result.join(Fact::Bits(u128::from(value)));
+                                            continue;
+                                        }
                                         if matches!(target.def, InstanceKind::Intrinsic(_))
                                             && self.tcx.item_name(target.def_id()).as_str() == "black_box" && args.len() == 1 {
                                             targets_safe &= self.facts.safe.contains(&target);
@@ -569,9 +576,6 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                                         let fact = if let Fact::Argument(argument) = fact {
                                             args.get(argument.saturating_sub(1)).filter(|argument| normalize(argument.node.ty(body, self.tcx)) == result_ty)
                                                 .map_or(Fact::Unknown, |argument| Fact::operand(self.tcx, instance, &index, &state, &argument.node))
-                                        } else { fact };
-                                        let fact = if irq && result_ty.is_bool() {
-                                            crate::irq_bool(self.tcx, target).map_or(fact, |value| Fact::Bits(u128::from(value)))
                                         } else { fact };
                                         result = result.join(fact);
                                     }

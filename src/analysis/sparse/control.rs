@@ -394,7 +394,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
         if coarse.is_empty() { return Ok(coarse); }
         let before = self.budget.steps;
         let saved_refinement_limit = self.budget.refinement_limit;
-        let allowance = if self.facts.exclusions.contains(&self.frames[point.frame].instance) {
+        let allowance = if self.return_exclusion(self.frames[point.frame].instance) {
             limits.scalar_steps
         } else { limits.scalar_steps.min(4096) };
         let allowance = allowance.min(self.budget.limit.saturating_sub(before) / 2);
@@ -550,7 +550,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                             TerminatorKind::Drop { target, .. } => *target == successor,
                             _ => false,
                         };
-                        if !memory && normal_call && self.facts.exclusions.contains(&frame.instance)
+                        if !memory && normal_call && self.return_exclusion(frame.instance)
                             && !path.returns.contains(&at) { path.returns.push(at); }
                         if !memory && !normal_call && matches!(data.terminator().kind,
                             TerminatorKind::Call { .. } | TerminatorKind::Drop { .. }) { path.unresolved = true; }
@@ -702,7 +702,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                             continue;
                         };
                         if self.excludes_return(caller, instance) { continue; }
-                        if !self.facts.exclusions.contains(&instance) || !self.trust.checks(instance.def_id())
+                        if !self.return_exclusion(instance) || !self.trust.checks(instance.def_id())
                             || self.tcx.is_foreign_item(instance.def_id())
                             || matches!(instance.def, InstanceKind::Intrinsic(_) | InstanceKind::LlvmIntrinsic(_)
                                 | InstanceKind::Virtual(..) | InstanceKind::Shim(ty::ShimKind::DropGlue(_, None)))

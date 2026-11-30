@@ -40,6 +40,7 @@ pub(super) struct PointerFacts<'tcx> {
     pub safe_candidates: HashMap<(Instance<'tcx>, Location), HashSet<Instance<'tcx>>>,
     pub safe: HashSet<Instance<'tcx>>,
     pub exclusions: HashSet<Instance<'tcx>>,
+    pub full_exclusions: HashSet<Instance<'tcx>>,
     pub pointees: HashMap<(Instance<'tcx>, rustc_middle::mir::Local), HashSet<PointerObject<'tcx>>>,
     pub pointee_ranges: HashMap<(Instance<'tcx>, rustc_middle::mir::Local), HashSet<(PointerObject<'tcx>, Option<(u64, u64)>)>>,
 }
@@ -1962,6 +1963,7 @@ impl<'tcx> GlobalPointers<'tcx> {
         let summary_started = std::time::Instant::now();
         let mut safe = HashSet::new();
         let mut exclusions = HashSet::new();
+        let mut full_exclusions = HashSet::new();
         let mut pointer_calls = covered_calls.clone();
         let mut safe_candidates = candidates.clone();
         let mut context_calls = HashSet::new();
@@ -1977,6 +1979,7 @@ impl<'tcx> GlobalPointers<'tcx> {
             safe_candidates: HashMap::new(),
             safe: HashSet::new(),
             exclusions: HashSet::new(),
+            full_exclusions: HashSet::new(),
             covered_calls: HashSet::new(),
             pointer_calls: HashSet::new(),
             context_calls: HashSet::new(),
@@ -2000,6 +2003,7 @@ impl<'tcx> GlobalPointers<'tcx> {
             let callable_instances = &callable_instances;
             let results: Vec<_> = rustc_data_structures::sync::par_map(0..workers, |_| {
                 let mut exclusions = HashSet::new();
+                let mut full_exclusions = HashSet::new();
                 let mut rejected = HashSet::new();
                 let mut covered_calls = HashSet::new();
                 let mut pointer_calls = HashSet::new();
@@ -2064,8 +2068,23 @@ impl<'tcx> GlobalPointers<'tcx> {
                         rejected.insert(instance);
                         continue;
                     };
-                    if index.stops.iter().any(Option::is_some) {
-                        exclusions.insert(instance);
+                    if index.stops.iter().any(Option::is_some) { full_exclusions.insert(instance); }
+                    for (block, _) in index.body.basic_blocks.iter_enumerated()
+                        .filter(|(block, _)| index.stops[block.as_usize()].is_some())
+                    {
+                        let mut pending = vec![block];
+                        let mut visited = HashSet::new();
+                        let mut returns = false;
+                        while let Some(block) = pending.pop() {
+                            if !irq_check_rupta::limits::checkpoint() { returns = true; break; }
+                            if !visited.insert(block) { continue; }
+                            let terminator = index.body.basic_blocks[block].terminator();
+                            if matches!(terminator.kind, rustc_middle::mir::TerminatorKind::Return
+                                | rustc_middle::mir::TerminatorKind::TailCall { .. })
+                            { returns = true; break; }
+                            pending.extend(terminator.successors());
+                        }
+                        if !returns { exclusions.insert(instance); break; }
                     }
                     for location in index.calls {
                         let terminator = index.body.basic_blocks[location.block].terminator();
@@ -2469,14 +2488,15 @@ impl<'tcx> GlobalPointers<'tcx> {
                         }
                     }
                 }
-                (exclusions, rejected, covered_calls, pointer_calls, context_calls, safe_candidates,
+                (exclusions, full_exclusions, rejected, covered_calls, pointer_calls, context_calls, safe_candidates,
                     closed_trait_calls, closed_trait_types, safety_callers, pending, summary_gaps,
                     summary_queries, summary_transfers)
             });
-            for (local_exclusions, local_rejected, local_covered, local_pointers, local_contexts,
+            for (local_exclusions, local_full_exclusions, local_rejected, local_covered, local_pointers, local_contexts,
                 local_candidates, local_traits, local_types, local_callers, targets, gaps, queries, transfers) in results
             {
                 exclusions.extend(local_exclusions);
+                full_exclusions.extend(local_full_exclusions);
                 rejected.extend(local_rejected);
                 covered_calls.extend(local_covered);
                 pointer_calls.extend(local_pointers);
@@ -2506,11 +2526,21 @@ impl<'tcx> GlobalPointers<'tcx> {
         for (&(caller, _), targets) in &safe_candidates {
             for &target in targets { safety_callers.entry(target).or_default().insert(caller); }
         }
-        let mut pending: Vec<_> = exclusions.iter().copied().collect();
-        while let Some(target) = pending.pop() {
-            if !irq_check_rupta::limits::checkpoint() { break; }
-            for &caller in safety_callers.get(&target).into_iter().flatten() {
-                if exclusions.insert(caller) { pending.push(caller); }
+        for exclusions in [&mut exclusions, &mut full_exclusions] {
+            let mut pending: Vec<_> = exclusions.iter().copied().collect();
+            while let Some(target) = pending.pop() {
+                if !irq_check_rupta::limits::checkpoint() { break; }
+                let returned = if tcx.is_foreign_item(target.def_id()) {
+                    Some(tcx.fn_sig(target.def_id()).instantiate(tcx, target.args).skip_binder().output())
+                } else if irq_check_rupta::util::type_util::has_instance_mir(tcx, target.def) {
+                    let body = tcx.instance_mir(target.def);
+                    Some(target.instantiate_mir_and_normalize_erasing_regions(tcx,
+                        ty::TypingEnv::fully_monomorphized(), ty::EarlyBinder::bind(tcx, body.return_ty())))
+                } else { None };
+                if returned.is_some_and(|ty| ty.is_never()) { continue; }
+                for &caller in safety_callers.get(&target).into_iter().flatten() {
+                    if exclusions.insert(caller) { pending.push(caller); }
+                }
             }
         }
         let mut instance_contexts = HashMap::<_, Vec<_>>::new();
@@ -2663,6 +2693,9 @@ impl<'tcx> GlobalPointers<'tcx> {
                 pointee_ranges.len()
             );
         }
+        if crate::reporting::configuration().stats {
+            eprintln!("irq-check: return exclusion summaries basic={} full={}", exclusions.len(), full_exclusions.len());
+        }
         let facts = PointerFacts {
             nodes,
             local_nodes,
@@ -2677,6 +2710,7 @@ impl<'tcx> GlobalPointers<'tcx> {
             safe_candidates,
             safe,
             exclusions,
+            full_exclusions,
             pointees,
             pointee_ranges,
         };
