@@ -1,0 +1,19 @@
+[package]
+name = "irq-contracts"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "irq_contract_values"
+
+[features]
+negative = []
+body-forbidden = []
+invalid-return = []
+conflicting = []
+missing-unsafe = []
+safe-block = []
+
+[lints]
+workspace = true

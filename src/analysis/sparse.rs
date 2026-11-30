@@ -2866,6 +2866,12 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                 continue;
             };
             if self.excludes_return(point, instance) { continue; }
+            if self.frames[point.frame].irq && offset == 0 && requested.is_bool()
+                && let Some(value) = crate::irq_bool(self.tcx, instance)
+            {
+                result.push(Alternative { value: Value::Bits(u128::from(value)), guards: target.guards });
+                continue;
+            }
             let name = self
                 .tcx
                 .opt_item_name(instance.def_id())

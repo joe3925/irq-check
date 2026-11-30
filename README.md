@@ -76,7 +76,7 @@ Memory-preservation checks use backend write regions and supported effect summar
 
 Target resolution and callee inspection continue when control is unresolved. Unknown return behaviour does not remove a normal MIR continuation or require a termination proof. Explicit unreachable exclusions retain their call-path checks. Return values, branch conditions, and memory effects remain separate: assuming continuation does not prove an Ok result, a branch condition, or an unchanged callback pointer. Trust retains its existing scope.
 
-An established forbidden binding produces a forbidden-target error. If its IRQ path is unresolved, the same error includes a reachability uncertainty note and the source locations that caused uncertainty. An unresolved target still produces an unknown-call error. A backend candidate alone cannot produce a forbidden-target error. The evidence retains whether the path is proved; the diagnostic does not change that fact. A feasible path for some valid input is sufficient; the call need not occur for every input. Use `irq::unreachable(unsafe)` only for a reviewed fatal path.
+An established forbidden binding produces a forbidden-target error. If its IRQ path is unresolved, the same error includes a reachability uncertainty note and the source locations that caused uncertainty. An unresolved target still produces an unknown-call error. A backend candidate alone cannot produce a forbidden-target error. The evidence retains whether the path is proved; the diagnostic does not change that fact. A feasible path for some valid input is sufficient; the call need not occur for every input. Use `irq::unreachable(unsafe)` only for a reviewed path that cannot run in IRQ context.
 
 For primitive integer and Boolean root arguments, the checker first tries two separate input assignments: all zero and all one. Each attempt has one scalar-step allowance. These attempts can report an established forbidden path. They cannot produce a Safe summary. If neither attempt proves a forbidden path, the normal analysis still runs. The attempts do not reset the process time or memory limits.
 
@@ -147,7 +147,7 @@ unsafe {
 }
 ```
 
-Use this mark only as a last resort for reviewed external code. Prefer `trusted` for a local operation and `unreachable` for a fatal path that cannot run in IRQ context. Put the safety reason in a safety comment, not in the attribute arguments. The intended external-code restriction is a usage rule, not a crate-identity check.
+Use this mark only as a last resort for reviewed external code. Prefer `trusted` for a local operation and `unreachable` for a path that cannot run in IRQ context. Put the safety reason in a safety comment, not in the attribute arguments. The intended external-code restriction is a usage rule, not a crate-identity check.
 
 The checker still analyzes the block and its synchronous calls. The mark accepts unresolved operations, effects, and reachability in that invocation. It does not accept a forbidden call on a proved feasible IRQ path. It does not accept compiler errors, invalid metadata, or whole-analysis resource failures.
 
@@ -155,20 +155,36 @@ Acceptance ends when the invocation returns or unwinds out. Stored callbacks, re
 
 With `IRQ_CHECK_DUMP_DIR`, `<crate>-accepted-gaps.json` records accepted diagnostics and the sites that accept them. The graph retains the original gaps. Accepted gaps are not proved-safe summaries.
 
-## Exclude a fatal error path
+## Exclude an IRQ path
 
 ```rust
-if invalid_state {
+if !in_irq() {
     #[cfg_attr(irq_check, irq::unreachable(unsafe))]
     unsafe {
-        panic!("invalid state");
+        task_only_operation();
     }
 }
 ```
 
-This mark asserts that the block cannot run in interrupt context. The block must be an explicit unsafe block and must not return. Use it only on a fatal error path whose condition you have checked. The checker cannot prove this assertion.
+This mark asserts that the block cannot run in interrupt context. The attribute requires an explicit unsafe block and the `(unsafe)` argument to acknowledge the assertion. The block can return, break, or continue. Place it inside an `if`, `for`, or `while` body whose condition excludes IRQ execution. The checker stops that IRQ path at the block entry; other paths through the function remain checked. The checker does not prove the assertion.
 
 The checker does not follow interrupt calls from the marked block. This includes known forbidden calls. Normal Rust compilation and runtime behavior do not change. The mark does not call `unreachable_unchecked`, add undefined behavior, or mark a called helper as unreachable from other call sites. A nested closure or async body does not inherit the mark.
+
+## Set Boolean results in IRQ context
+
+```rust
+#[cfg_attr(irq_check, irq::irq_true(unsafe))]
+fn in_irq() -> bool {
+    IRQ_ACTIVE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg_attr(irq_check, irq::irq_false(unsafe))]
+fn outside_irq() -> bool {
+    !in_irq()
+}
+```
+
+These attributes assert the result of a synchronous function or method that returns `bool`. They require the `(unsafe)` argument and cannot be combined. This argument acknowledges an assertion supplied by the developer. The function does not need to be unsafe, and no unsafe block is required. Trait method contracts apply to their implementations. During IRQ analysis, a call result is `true` or `false` as specified. Outside IRQ analysis, the checker uses the function body. Runtime code does not change. The checker still checks the body and its effects; these attributes do not permit forbidden calls. Use them only when the IRQ context contract holds at every applicable call.
 
 ## Check dependencies
 
@@ -190,4 +206,4 @@ Selection uses Cargo's resolved package identity. It respects dependency renames
 
 There is no crate-wide exclusion. Use a narrow explicit unsafe block when a reviewed analysis gap must be accepted. `core`, `alloc`, and `std` retain their built-in checks.
 
-Internal metadata stores block scopes and package selection for the current invocation. The interface is `strict-blocks-4`. Checker build output is temporary and is not reused by later invocations.
+Internal metadata stores block scopes and package selection for the current invocation. The interface is `irq-contracts-5`. Checker build output is temporary and is not reused by later invocations.

@@ -41,7 +41,7 @@ try {
     New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
     $env:CARGO_TARGET_DIR = if ($CargoTargetDirectory) { [IO.Path]::GetFullPath($CargoTargetDirectory) } elseif ($Fast) { Join-Path $PSScriptRoot '../target/scenario-fast-cargo' } else { Join-Path $logDirectory 'cargo' }
     foreach ($name in $Scenario) {
-        if ($name -notin @('formatting', 'mixed-dyn', 'correlated-dyn', 'erased-records', 'pointer-alias', 'context-growth', 'heap-context', 'leaf-reads', 'batch-frontier', 'read-chain', 'heap-read-chain', 'context-retirement', 'return-widening', 'recursive-bindings')) { throw "Unknown scenario: $name" }
+        if ($name -notin @('irq-contracts', 'formatting', 'mixed-dyn', 'correlated-dyn', 'erased-records', 'pointer-alias', 'context-growth', 'heap-context', 'leaf-reads', 'batch-frontier', 'read-chain', 'heap-read-chain', 'context-retirement', 'return-widening', 'recursive-bindings')) { throw "Unknown scenario: $name" }
         $env:IRQ_CHECK_REQUIRED_CRATE = $name.Replace('-', '_')
         foreach ($negative in @($false, $true)) {
             $variant = if ($negative) { 'negative' } else { 'safe' }
@@ -49,6 +49,7 @@ try {
             $env:IRQ_CHECK_DUMP_DIR = Join-Path $logDirectory "$name-$variant-evidence"
             $arguments = @('--cargo', 'build', '--manifest-path', (Join-Path $PSScriptRoot "$name/Cargo.toml"), '-p', $name, '--release', '--target', 'x86_64-unknown-none', '-Zbuild-std=core,alloc,compiler_builtins', '-Zbuild-std-features=compiler-builtins-mem')
             if ($Fast) { $arguments[1] = 'rustc' }
+            if ($name -eq 'irq-contracts') { $arguments += @('--bin', 'irq-contracts') }
             $featuresForRun = @($Features -split ',' | Where-Object { $_ })
             if ($negative) { $featuresForRun += 'negative' }
             if ($featuresForRun.Count) { $arguments += @('--features', ($featuresForRun -join ',')) }
@@ -66,6 +67,7 @@ try {
             $result = $invocation.ExitCode
             $output = $invocation.Output
             $expected = switch ($name) {
+                'irq-contracts' { 'forbidden_contract' }
                 'formatting' { 'forbidden_format' }
                 'mixed-dyn' { 'Bad' }
                 'correlated-dyn' { 'Bad' }
@@ -81,12 +83,12 @@ try {
                 'recursive-bindings' { 'Forbidden' }
                 'batch-frontier' { 'shared' }
             }
-            $expectInvalid = $name -eq 'recursive-bindings' -and 'escaping-cut' -in $featuresForRun
+            $expectInvalid = $name -eq 'irq-contracts' -and ('invalid-return' -in $featuresForRun -or 'conflicting' -in $featuresForRun -or 'missing-unsafe' -in $featuresForRun -or 'safe-block' -in $featuresForRun)
             $expectUnknown = $name -eq 'recursive-bindings' -and 'coverage-unknown' -in $featuresForRun
-            $expectForbidden = $negative -and !$expectUnknown -and !($name -eq 'recursive-bindings' -and
+            $expectForbidden = ($negative -or ($name -eq 'irq-contracts' -and 'body-forbidden' -in $featuresForRun)) -and !$expectUnknown -and !($name -eq 'recursive-bindings' -and
                 ('cut' -in $featuresForRun -or ('stable-cycle' -in $featuresForRun -and 'unbounded' -notin $featuresForRun)))
             $accepted = if ($expectInvalid) {
-                $result -ne 0 -and $output.Contains('irq::unreachable(unsafe) requires a block that cannot return') -and $output -notmatch 'internal compiler error|panicked at|error\[E\d+\]'
+                $result -ne 0 -and ($output.Contains('require a function returning bool') -or $output.Contains('conflicting irq::irq_true') -or $output.Contains('irq::unreachable(unsafe) requires an explicit unsafe block')) -and $output -notmatch 'internal compiler error|panicked at|error\[E\d+\]'
             } elseif ($expectUnknown) {
                 $result -ne 0 -and $output.Contains('interrupt call path cannot be fully checked') -and $output.Contains('the storage address is unknown') -and $output -notmatch 'irq::forbidden|internal compiler error|panicked at|error\[E\d+\]|did not reach a complete result'
             } elseif ($expectForbidden) {
@@ -128,7 +130,7 @@ try {
                     }
                 }
                 $safeSummary = !$expectForbidden -and @($roots | Where-Object { $_.instance -notin $evidence.safe_summaries }).Count -eq 0
-                $accepted = $accepted -and $roots.Count -gt 0 -and ($indirect -or $safeSummary -or $expectUnknown) -and $expectedReachable -and !$evidence.incomplete -and $evidence.compiler -eq $compilerCommit -and $evidence.target -eq 'x86_64-unknown-none' -and 'core' -in $evidence.checked_crates -and $name.Replace('-', '_') -in $evidence.checked_crates
+                $accepted = $accepted -and $roots.Count -gt 0 -and ($indirect -or $safeSummary -or $expectUnknown -or $name -eq 'irq-contracts') -and $expectedReachable -and !$evidence.incomplete -and $evidence.compiler -eq $compilerCommit -and $evidence.target -eq 'x86_64-unknown-none' -and 'core' -in $evidence.checked_crates -and $name.Replace('-', '_') -in $evidence.checked_crates
                 if ($expectForbidden -and !$expectedProven) {
                     $accepted = $accepted -and $output.Contains('reachability is uncertain: analysis could not determine whether execution reaches this forbidden call')
                 }

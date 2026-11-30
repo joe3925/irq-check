@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 
-pub const INTERFACE: &str = "strict-blocks-4";
+pub const INTERFACE: &str = "irq-contracts-5";
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct ScopeMarks {

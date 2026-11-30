@@ -570,6 +570,9 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                                             args.get(argument.saturating_sub(1)).filter(|argument| normalize(argument.node.ty(body, self.tcx)) == result_ty)
                                                 .map_or(Fact::Unknown, |argument| Fact::operand(self.tcx, instance, &index, &state, &argument.node))
                                         } else { fact };
+                                        let fact = if irq && result_ty.is_bool() {
+                                            crate::irq_bool(self.tcx, target).map_or(fact, |value| Fact::Bits(u128::from(value)))
+                                        } else { fact };
                                         result = result.join(fact);
                                     }
                                     call_safe |= targets_safe;

@@ -60,6 +60,18 @@ fn marked(tcx: TyCtxt<'_>, def: DefId, name: &str) -> bool {
         .is_some()
 }
 
+fn irq_bool(tcx: TyCtxt<'_>, instance: Instance<'_>) -> Option<bool> {
+    let def = instance.def_id();
+    let inherited = tcx.opt_associated_item(def).and_then(|item| item.trait_item_def_id());
+    if marked(tcx, def, "irq_true") || inherited.is_some_and(|def| marked(tcx, def, "irq_true")) {
+        Some(true)
+    } else if marked(tcx, def, "irq_false") || inherited.is_some_and(|def| marked(tcx, def, "irq_false")) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn forbidden(tcx: TyCtxt<'_>, instance: Instance<'_>) -> Option<String> {
     let path = tcx.def_path_str(instance.def_id());
     if marked(tcx, instance.def_id(), "forbidden") {
@@ -468,7 +480,7 @@ impl Callbacks for Checker {
                         if path_proven {
                             diagnostic.note("the call target and a feasible interrupt path are established");
                         }
-                        diagnostic.note("irq::unreachable(unsafe) can exclude a reviewed fatal IRQ path only in an explicit block that cannot return");
+                        diagnostic.note("irq::unreachable(unsafe) excludes a reviewed block from IRQ paths");
                     }
                     if let Some(id) = site && crate::reporting::configuration().explain {
                         let site = &analysis.sites[id];

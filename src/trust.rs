@@ -1,11 +1,10 @@
 use crate::policy::{self, CrateData, Policy, ScopeMarks};
 use rustc_ast::attr::AttributeExt;
 use rustc_hir::def_id::{CrateNum, DefId, DefIndex, LOCAL_CRATE};
-use rustc_hir::intravisit::{self, Visitor};
 use rustc_hir::{BlockCheckMode, ExprKind, HirId, Node, UnsafeSource};
 use rustc_middle::mir::{Body, SourceScope};
 use rustc_middle::ty::{Instance, InstanceKind, TyCtxt};
-use rustc_span::{Span, Symbol};
+use rustc_span::Symbol;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -22,49 +21,6 @@ pub enum ScopeMark {
     Trusted,
     Unreachable,
     AllowIncomplete,
-}
-
-#[derive(Default)]
-struct ErrorPath {
-    targets: HashSet<HirId>,
-    forbidden_breaks: HashSet<HirId>,
-    exits: Vec<Span>,
-}
-
-impl<'hir> Visitor<'hir> for ErrorPath {
-    fn visit_expr(&mut self, expression: &'hir rustc_hir::Expr<'hir>) {
-        let block = match expression.kind {
-            ExprKind::Loop(block, ..) | ExprKind::Block(block, _) => Some(block.hir_id),
-            _ => None,
-        };
-        if let Some(block) = block {
-            self.targets.insert(expression.hir_id);
-            self.targets.insert(block);
-        }
-        match expression.kind {
-            ExprKind::Ret(_) => self.exits.push(expression.span),
-            ExprKind::Break(destination, _)
-                if destination
-                    .target_id
-                    .is_ok_and(|target| self.forbidden_breaks.contains(&target)) =>
-            {
-                self.exits.push(expression.span);
-            }
-            ExprKind::Break(destination, _) | ExprKind::Continue(destination)
-                if !destination
-                    .target_id
-                    .is_ok_and(|target| self.targets.contains(&target)) =>
-            {
-                self.exits.push(expression.span);
-            }
-            _ => {}
-        }
-        intravisit::walk_expr(self, expression);
-        if let Some(block) = block {
-            self.targets.remove(&expression.hir_id);
-            self.targets.remove(&block);
-        }
-    }
 }
 
 impl Trust {
@@ -144,42 +100,10 @@ impl Trust {
                                 matches!(expression.kind, ExprKind::Block(block, _)
                                     if block.rules == BlockCheckMode::UnsafeBlock(UnsafeSource::UserProvided))
                             });
-                            let nonreturning = !unreachable || expression.is_some_and(|expression| {
-                                let mut pending = vec![expression];
-                                while let Some(expression) = pending.pop() {
-                                    if tcx.typeck(id.owner.def_id).expr_ty(expression).is_never() { continue; }
-                                    match expression.kind {
-                                        ExprKind::Block(block, _) => {
-                                            let mut exits = ErrorPath::default();
-                                            exits.visit_block(block);
-                                            if !exits.exits.is_empty() { return false; }
-                                            let tail = block.expr.or_else(|| block.stmts.last().and_then(|statement| match statement.kind {
-                                                rustc_hir::StmtKind::Expr(expression) | rustc_hir::StmtKind::Semi(expression) => Some(expression),
-                                                _ => None,
-                                            }));
-                                            let Some(tail) = tail else { return false };
-                                            pending.push(tail);
-                                        }
-                                        ExprKind::Loop(block, _, rustc_hir::LoopSource::Loop, _) => {
-                                            let mut exits = ErrorPath::default();
-                                            exits.targets.extend([expression.hir_id, block.hir_id]);
-                                            exits.forbidden_breaks.extend([expression.hir_id, block.hir_id]);
-                                            exits.visit_block(block);
-                                            if !exits.exits.is_empty() { return false; }
-                                        }
-                                        ExprKind::If(_, yes, Some(no)) => { pending.push(yes); pending.push(no); }
-                                        ExprKind::DropTemps(value) => pending.push(value),
-                                        _ => return false,
-                                    }
-                                }
-                                true
-                            });
                             if !valid_argument || !valid_block {
                                 let mut diagnostic = tcx.dcx().struct_span_err(
                                     item.span,
-                                    format!(
-                                        "irq::{name}(unsafe) requires an explicit unsafe block"
-                                    ),
+                                    format!("irq::{name}(unsafe) requires an explicit unsafe block"),
                                 );
                                 diagnostic.help(
                                 format!("use #[cfg_attr(irq_check, irq::{name}(unsafe))] unsafe {{ ... }}"),
@@ -187,36 +111,37 @@ impl Trust {
                                 diagnostic.note("functions, safe blocks, and marks without (unsafe) are not accepted");
                                 diagnostic.emit();
                                 invalid = true;
-                            } else if !nonreturning
-                            {
-                                let mut diagnostic = tcx.dcx().struct_span_err(
-                                    item.span,
-                                    "irq::unreachable(unsafe) requires a block that cannot return",
-                                );
-                                diagnostic.help("use this mark only on a fatal error path that ends in panic, abort, or a non-returning call");
-                                diagnostic.emit();
-                                invalid = true;
                             } else {
-                                if unreachable {
-                                    let mut error_path = ErrorPath::default();
-                                    error_path.visit_expr(expression.unwrap());
-                                    if !error_path.exits.is_empty() {
-                                        let mut diagnostic = tcx.dcx().struct_span_err(item.span, "irq::unreachable(unsafe) cannot return or jump outside its error block");
-                                        for span in error_path.exits {
-                                            diagnostic.span_label(
-                                                span,
-                                                "this exit can continue normal execution",
-                                            );
-                                        }
-                                        diagnostic.help("end the error path in panic, abort, or a non-returning call");
-                                        diagnostic.emit();
-                                        invalid = true;
-                                        continue;
-                                    }
-                                }
                                 let mark = if unreachable { 2 } else if allow_incomplete { 4 } else { 1 };
                                 *blocks.entry(id).or_default() |= mark;
                                 *blocks.entry(expression.unwrap().hir_id).or_default() |= mark;
+                            }
+                        }
+                        if attribute.path_matches(&[Symbol::intern("irq"), Symbol::intern("irq_true")])
+                            || attribute.path_matches(&[Symbol::intern("irq"), Symbol::intern("irq_false")])
+                        {
+                            let def = match tcx.hir_node(id) {
+                                Node::Item(item) if matches!(item.kind, rustc_hir::ItemKind::Fn { .. }) => Some(item.owner_id.to_def_id()),
+                                Node::ImplItem(item) if matches!(item.kind, rustc_hir::ImplItemKind::Fn(..)) => Some(item.owner_id.to_def_id()),
+                                Node::TraitItem(item) if matches!(item.kind, rustc_hir::TraitItemKind::Fn(..)) => Some(item.owner_id.to_def_id()),
+                                Node::ForeignItem(item) if matches!(item.kind, rustc_hir::ForeignItemKind::Fn(..)) => Some(item.owner_id.to_def_id()),
+                                _ => None,
+                            };
+                            let valid_argument = attribute.meta_item_list().is_some_and(|list| {
+                                list.len() == 1 && list[0].has_name(Symbol::intern("unsafe")) && list[0].is_word()
+                            });
+                            if !valid_argument || !def.is_some_and(|def| tcx.fn_sig(def).skip_binder().skip_binder().output().is_bool()) {
+                                tcx.dcx().span_err(item.span, "irq::irq_true and irq::irq_false require a function returning bool and the (unsafe) argument");
+                                invalid = true;
+                            }
+                            if let Some(def) = def {
+                                let inherited = tcx.opt_associated_item(def).and_then(|item| item.trait_item_def_id());
+                                let yes = crate::marked(tcx, def, "irq_true") || inherited.is_some_and(|def| crate::marked(tcx, def, "irq_true"));
+                                let no = crate::marked(tcx, def, "irq_false") || inherited.is_some_and(|def| crate::marked(tcx, def, "irq_false"));
+                                if yes && no {
+                                    tcx.dcx().span_err(item.span, "conflicting irq::irq_true and irq::irq_false contracts");
+                                    invalid = true;
+                                }
                             }
                         }
                         if attribute

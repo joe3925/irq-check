@@ -60,6 +60,10 @@ name = "heap-read-chain"
 version = "0.1.0"
 
 [[package]]
+name = "irq-contracts"
+version = "0.1.0"
+
+[[package]]
 name = "kernel-caller-inputs"
 version = "0.1.0"
 
