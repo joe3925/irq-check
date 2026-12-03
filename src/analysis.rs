@@ -8,7 +8,6 @@ use rustc_middle::mir::{self, Location, TerminatorKind};
 use rustc_middle::ty::{self, Instance, InstanceKind, TyCtxt, TypingEnv};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use query::{Guard, QueryStop, ReadOutcome, RequestMode};
 use sparse::{Alternative, Frame, Point, Solver, Value};
 
@@ -169,37 +168,65 @@ impl<'tcx> Analysis<'tcx> {
             }
         }
         drop(callers);
-        let workers = crate::worker_limit().min(8).min(roots.len().max(1));
         let mut callees = HashMap::<_, HashSet<_>>::new();
         for (&(caller, _), targets) in &facts.safe_candidates {
             callees.entry(caller).or_default().extend(targets.iter().copied());
         }
+        let mut parents: Vec<_> = (0..roots.len()).collect();
+        let representative = |mut root: usize, parents: &mut [usize]| {
+            while parents[root] != root {
+                parents[root] = parents[parents[root]];
+                root = parents[root];
+            }
+            root
+        };
+        let mut owners = HashMap::new();
         let mut ordered_roots = Vec::new();
         for (ordinal, &root) in roots.iter().enumerate() {
             let mut reachable = HashSet::new();
             let mut pending = vec![root];
             while let Some(instance) = pending.pop() {
+                if facts.safe.contains(&instance) || crate::forbidden(tcx, instance).is_some() || !trust.checks(instance.def_id())
+                    || crate::known_intrinsic(tcx, instance)
+                    || matches!(instance.def, InstanceKind::Shim(ty::ShimKind::DropGlue(_, None)))
+                    || matches!(instance.def, InstanceKind::Intrinsic(_)) && LEAF_INTRINSICS.contains(&tcx.item_name(instance.def_id()).as_str())
+                { continue; }
                 if reachable.insert(instance) {
+                    if let Some(&owner) = owners.get(&instance) {
+                        let left = representative(ordinal, &mut parents);
+                        let right = representative(owner, &mut parents);
+                        parents[left.max(right)] = left.min(right);
+                    } else {
+                        owners.insert(instance, ordinal);
+                    }
                     pending.extend(callees.get(&instance).into_iter().flatten().copied());
                 }
             }
             ordered_roots.push((reachable.len(), ordinal, root));
         }
         ordered_roots.sort_unstable_by_key(|&(cost, ordinal, _)| (std::cmp::Reverse(cost), ordinal));
-        let mut groups = vec![(0usize, Vec::new()); workers];
+        let mut groups = vec![(0usize, Vec::new()); roots.len().max(1)];
         for (cost, ordinal, root) in ordered_roots {
-            let worker = groups.iter().enumerate().min_by_key(|&(worker, (load, _))| (*load, worker)).unwrap().0;
-            groups[worker].0 = groups[worker].0.saturating_add(cost);
-            groups[worker].1.push((ordinal, root));
+            let task = representative(ordinal, &mut parents);
+            groups[task].0 = groups[task].0.saturating_add(cost);
+            groups[task].1.push((ordinal, root));
         }
-        let active_workers = AtomicUsize::new(workers);
+        groups.retain(|(_, group)| !group.is_empty() || roots.is_empty());
+        groups.sort_unstable_by_key(|(cost, group)| (std::cmp::Reverse(*cost), group.first().map(|&(ordinal, _)| ordinal)));
+        let tasks = groups.len();
+        let workers = crate::worker_limit().min(tasks);
+        drop(owners);
+        drop(callees);
         let started = std::time::Instant::now();
         let root_cpu = crate::reporting::cpu_seconds();
-        let results: Vec<_> = rustc_data_structures::sync::par_map(groups.into_iter().enumerate(), |(worker, (_, roots))| {
+        let results: Vec<_> = rustc_data_structures::sync::par_map(groups.into_iter().enumerate(), |(task, (_, roots))| {
             let instances: Vec<_> = roots.iter().map(|&(_, instance)| instance).collect();
+            if crate::reporting::configuration().stats {
+                eprintln!("irq-check: root task={task} roots={:?}", instances.iter().map(ToString::to_string).collect::<Vec<_>>());
+            }
             let refine_immediately = facts.full_exclusions.len() <= 64;
             let mut result = Self::check_roots(tcx, trust, &exported, &candidates, &binding_independent, &diagnostic_independent,
-                &facts, &discovery_roots, &forbidden_distance, &instances, &active_workers, refine_immediately, None);
+                &facts, &discovery_roots, &forbidden_distance, &instances, refine_immediately, None);
             let mut refine = false;
             if !refine_immediately && !result.incomplete && facts.full_exclusions != facts.exclusions {
                 let mut pending: Vec<_> = result.roots.values().map(|&root| (root, false, true, false)).collect();
@@ -226,28 +253,27 @@ impl<'tcx> Analysis<'tcx> {
             }
             if refine {
                 if crate::reporting::configuration().stats {
-                    eprintln!("irq-check: refining returning exclusions worker={worker} roots={}", instances.len());
+                    eprintln!("irq-check: refining returning exclusions task={task} roots={}", instances.len());
                 }
                 drop(result);
                 result = Self::check_roots(tcx, trust, &exported, &candidates, &binding_independent, &diagnostic_independent,
-                    &facts, &discovery_roots, &forbidden_distance, &instances, &active_workers, true, None);
+                    &facts, &discovery_roots, &forbidden_distance, &instances, true, None);
             }
-            active_workers.fetch_sub(1, Ordering::Relaxed);
-            (worker, result)
+            (task, result)
         });
         let root_seconds = started.elapsed().as_secs_f64();
         let root_cpu = root_cpu.zip(crate::reporting::cpu_seconds()).map(|(start, end)| end - start);
-        for (worker, mut result) in results {
+        for (task, mut result) in results {
             let site_offset = output.sites.len();
             let convert = |node: Node<'tcx>| Node {
                 instance: node.instance,
-                context: if node.context == usize::MAX { usize::MAX } else { node.context * workers + worker },
+                context: if node.context == usize::MAX { usize::MAX } else { node.context * tasks + task },
             };
             output.roots.extend(result.roots.into_iter().map(|(instance, node)| (instance, convert(node))));
             for site in &mut result.sites {
                 site.caller = convert(site.caller);
                 site.state += site_offset;
-                site.evidence.worker = Some(worker);
+                site.evidence.worker = Some(task);
             }
             output.sites.extend(result.sites);
             for (node, mut edges) in result.graph {
@@ -266,7 +292,7 @@ impl<'tcx> Analysis<'tcx> {
             for (key, count) in result.covered_calls { *output.covered_calls.entry(key).or_default() += count; }
         }
         if crate::reporting::configuration().stats {
-            eprintln!("irq-check: analysis timing global_seconds={global_seconds:.3} global_cpu_seconds={global_cpu:?} root_seconds={root_seconds:.3} root_cpu_seconds={root_cpu:?} roots={} workers={workers}", roots.len());
+            eprintln!("irq-check: analysis timing global_seconds={global_seconds:.3} global_cpu_seconds={global_cpu:?} root_seconds={root_seconds:.3} root_cpu_seconds={root_cpu:?} roots={} workers={workers} tasks={tasks}", roots.len());
         }
         output
     }
@@ -282,7 +308,6 @@ impl<'tcx> Analysis<'tcx> {
         discovery_roots: &[Instance<'tcx>],
         forbidden_distance: &HashMap<Instance<'tcx>, usize>,
         roots: &[Instance<'tcx>],
-        active_workers: &AtomicUsize,
         refine_returning_exclusions: bool,
         witness_value: Option<u128>,
     ) -> Self {
@@ -298,7 +323,7 @@ impl<'tcx> Analysis<'tcx> {
         let mut solver = Solver::new(tcx, trust, exported, facts);
         solver.refine_returning_exclusions = refine_returning_exclusions;
         solver.discovery_roots = discovery_roots.to_vec();
-        solver.cache_pool = Some((active_workers, if scalar_witness { crate::worker_limit().min(2) } else { 1 }));
+        solver.cache_limit = if scalar_witness { 512 * 1024 * 1024 } else { 1024 * 1024 * 1024 };
         solver.begin_query(0);
         let mut queue = VecDeque::new();
         let mut deferred = VecDeque::new();
@@ -322,7 +347,7 @@ impl<'tcx> Analysis<'tcx> {
         }) {
             let witnesses: Vec<_> = rustc_data_structures::sync::par_map([0, 1], |value|
                 Self::check_roots(tcx, trust, exported, candidates, binding_independent, diagnostic_independent, facts,
-                    discovery_roots, forbidden_distance, roots, active_workers, refine_returning_exclusions, Some(value)));
+                    discovery_roots, forbidden_distance, roots, refine_returning_exclusions, Some(value)));
             if let Some(reason) = irq_check_rupta::limits::stop_reason() {
                 output.incomplete = true;
                 output.limit_detail = reason.into();

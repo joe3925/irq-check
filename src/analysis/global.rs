@@ -2018,7 +2018,7 @@ impl<'tcx> GlobalPointers<'tcx> {
                 let mut summary_queries = 0usize;
                 let mut summary_transfers = 0usize;
                 let mut summary_solver = super::sparse::Solver::new(tcx, trust, &exported, &summary_facts);
-                summary_solver.cache_limit = (16 * 1024 * 1024).min(1024 * 1024 * 1024 / workers);
+                summary_solver.cache_limit = 16 * 1024 * 1024;
                 while irq_check_rupta::limits::checkpoint() {
                     let Some(&instance) = tasks.get(next.fetch_add(1, Ordering::Relaxed)) else { break; };
                     if crate::forbidden(tcx, instance).is_some() {

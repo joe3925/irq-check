@@ -19,18 +19,23 @@ pub fn configuration() -> Result<Limits, String> {
     CONFIG.get_or_init(|| {
         let available = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
         let mut values = [10240usize, 7200, 100000, available, 1000, 32, 256, 16, 256];
+        let mut explicit_memory = false;
         for (index, name) in ["IRQ_CHECK_MEMORY_MIB", "IRQ_CHECK_TIMEOUT_SECONDS", "IRQ_CHECK_QUERY_STEPS", "IRQ_CHECK_WORKERS", "IRQ_CHECK_SCALAR_STEPS", "IRQ_CHECK_ALTERNATIVES", "IRQ_CHECK_CALL_DEPTH", "IRQ_CHECK_FUNCTION_SCRATCH_MIB", "IRQ_CHECK_QUERY_SCRATCH_MIB"].iter().enumerate() {
             match std::env::var(name) {
                 Ok(value) => {
                     values[index] = value.parse().ok().filter(|value| *value > 0)
                         .ok_or_else(|| format!("{name} must be a positive integer"))?;
+                    explicit_memory |= index == 0;
                 }
                 Err(std::env::VarError::NotPresent) => {}
                 Err(error) => return Err(format!("cannot read {name}: {error}")),
             }
         }
-        if values[0] > 10240 {
-            return Err("IRQ_CHECK_MEMORY_MIB must not exceed 10240".into());
+        if !explicit_memory {
+            values[0] = values[3].min(available).saturating_mul(1024).saturating_add(4096).clamp(10240, 19456);
+        }
+        if values[0] > 19456 {
+            return Err("IRQ_CHECK_MEMORY_MIB must not exceed 19456".into());
         }
         if values[7] > values[0] || values[8] > values[0] {
             return Err("local scratch limits must not exceed IRQ_CHECK_MEMORY_MIB".into());
