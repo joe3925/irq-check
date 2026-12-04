@@ -383,13 +383,14 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
         left: &[(usize, Guard)],
         right: &[(usize, Guard)],
     ) -> Result<Option<Vec<(usize, Guard)>>, QueryStop> {
+        use rustc_data_structures::fx::{FxHashMap as HashMap, FxHashSet as HashSet};
         self.budget
             .charge((left.len() + right.len()) * std::mem::size_of::<(usize, Guard)>())?;
         let scratch = self.budget.scratch;
         let answer = (|| {
         self.budget.reserve((left.len() + right.len())
             * std::mem::size_of::<((usize, Location, Option<mir::Local>, bool, bool, bool, Option<usize>), usize)>() * 4)?;
-        let mut positions: HashMap<_, usize> = HashMap::new();
+        let mut positions: HashMap<_, usize> = HashMap::default();
         let mut result: Vec<(usize, Guard)> = Vec::new();
         for &(frame, guard) in left.iter().chain(right) {
             if guard.proof == GuardProof::Widened {
@@ -447,13 +448,14 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
         &mut self,
         values: Vec<Alternative<'tcx>>,
     ) -> Result<Vec<Alternative<'tcx>>, QueryStop> {
+        use rustc_data_structures::fx::{FxHashMap as HashMap, FxHashSet as HashSet};
         let scratch = self.budget.scratch;
         let stored = self.flow.bytes;
         let answer = (|| {
         let limit = irq_check_rupta::limits::configuration().expect("validated analysis limits").alternatives;
         self.budget
             .charge(values.capacity() * std::mem::size_of::<Alternative<'tcx>>())?;
-        let mut seen = HashMap::new();
+        let mut seen = HashMap::default();
         let mut result: Vec<Alternative<'tcx>> = Vec::new();
         for mut value in values {
             if value.guards.iter().any(|(frame, guard)| guard.input
@@ -491,7 +493,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                 }
                 break;
             }
-            let mut remove = HashSet::new();
+            let mut remove = HashSet::default();
             let guard_key = |&(frame, guard): &(usize, Guard)| (
                 frame, guard.branch.block, guard.branch.statement_index, guard.successor,
                 guard.index, guard.input, guard.phi, guard.iteration, guard.choice,
@@ -558,15 +560,17 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                 }
                 break;
             }
-            let branches: HashSet<_> = result
-                .iter()
-                .flat_map(|value| value.guards.iter())
-                .filter(|(_, guard)| guard.proof != GuardProof::Widened && guard.index.is_none() && !guard.input && !guard.phi && guard.choice.is_none())
-                .map(|(frame, guard)| (*frame, guard.branch))
-                .collect();
+            let mut branches = HashMap::<_, Vec<_>>::default();
+            for &(frame, guard) in result.iter().flat_map(|value| &value.guards) {
+                if guard.proof == GuardProof::Widened || guard.index.is_some()
+                    || guard.input || guard.phi || guard.choice.is_some()
+                { continue; }
+                let observed = branches.entry((frame, guard.branch)).or_default();
+                if !observed.contains(&guard.successor) { observed.push(guard.successor); }
+            }
             let mut reduced = false;
             let grouping_scratch = self.budget.scratch;
-            for (frame, branch) in branches {
+            for ((frame, branch), observed) in branches {
                 self.budget.scratch = grouping_scratch.saturating_add(self.flow.bytes.saturating_sub(stored));
                 let index = self.index(frame)?;
                 if branch.statement_index != index.body.basic_blocks[branch.block].statements.len() { continue; }
@@ -575,11 +579,13 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                 else {
                     continue;
                 };
+                let can_reduce = targets.all_targets().iter().all(|target| observed.contains(target));
                 let expected: HashSet<_> = targets.all_targets().iter().copied().collect();
-                let mut groups: HashMap<_, (HashSet<mir::BasicBlock>, Vec<usize>)> = HashMap::new();
+                let mut groups: HashMap<_, (HashSet<mir::BasicBlock>, Vec<usize>)> = HashMap::default();
                 for (ordinal, value) in result.iter().enumerate() {
                     self.budget
                         .charge(value.guards.len() * std::mem::size_of::<(usize, Guard)>())?;
+                    if !can_reduce { continue; }
                     if let Some((_, guard)) = value.guards.iter().find(|(owner, guard)| {
                         guard.proof != GuardProof::Widened && *owner == frame && guard.branch == branch && guard.index.is_none() && !guard.input && !guard.phi && guard.choice.is_none()
                     }) {
