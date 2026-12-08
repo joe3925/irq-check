@@ -1661,19 +1661,28 @@ pub fn matched_fn_sig<'tcx>(tcx: TyCtxt<'tcx>, fn_sig1: PolyFnSig<'tcx>, fn_sig2
 }
 
 // Given a dynamic type like "dyn Trait + Send", return the dynamic type "dyn Trait"
-pub fn strip_auto_traits<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
+pub fn strip_auto_traits<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+) -> Ty<'tcx> {
     if let TyKind::Dynamic(predicates, region) = ty.kind() {
-        let new_predicates = predicates.iter().filter(
-            |bound_pred: &rustc_middle::ty::Binder<'_, ExistentialPredicate<'tcx>>| {
-                match bound_pred.skip_binder() {
-                    ExistentialPredicate::AutoTrait(_) => false,
-                    _ => true,
-                }
-            }
-        );
+        let new_predicates: Vec<_> = predicates
+            .iter()
+            .filter(|pred| {
+                !matches!(
+                    pred.skip_binder(),
+                    ExistentialPredicate::AutoTrait(_)
+                )
+            })
+            .collect();
+
+        if new_predicates.is_empty() {
+            return ty;
+        }
+
         Ty::new_dynamic(
             tcx,
-            tcx.mk_poly_existential_predicates_from_iter(new_predicates),
+            tcx.mk_poly_existential_predicates(&new_predicates),
             *region,
         )
     } else {
