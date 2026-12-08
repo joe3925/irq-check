@@ -262,10 +262,6 @@ impl<'tcx, 'compilation, S: ContextStrategy> ContextSensitivePTA<'tcx, 'compilat
 
     /// Process a resolved call according to the call type
     fn process_new_call(&mut self, callsite: &Rc<CSCallSite>, callee: &FuncId) {
-        if self.callback_contexts.contains(&callsite.func.cid) {
-            self.add_call_edge(callsite, &CSFuncId::new(callsite.func.cid, *callee));
-            return;
-        }
         let callee_def_id = self.acx.get_function_reference(*callee).def_id;
         if util::has_self_parameter(self.tcx(), callee_def_id) {
             if util::has_self_ref_parameter(self.tcx(), callee_def_id) {
@@ -308,11 +304,11 @@ impl<'tcx, 'compilation, S: ContextStrategy> ContextSensitivePTA<'tcx, 'compilat
         callee: &FuncId,
     ) -> ContextId {
         // Currently we treat all special callsites as static callsites
+        let context = self.ctx_strategy.new_static_call_context(callsite, *callee);
         if self.callback_contexts.contains(&callsite.func.cid) {
-            callsite.func.cid
-        } else {
-            self.ctx_strategy.new_static_call_context(callsite, *callee)
+            self.callback_contexts.insert(context);
         }
+        context
     }
 
     pub fn process_new_calls(&mut self, new_calls: &Vec<(Rc<CSCallSite>, FuncId)>) {
@@ -327,10 +323,6 @@ impl<'tcx, 'compilation, S: ContextStrategy> ContextSensitivePTA<'tcx, 'compilat
         new_call_instances: &Vec<(Rc<CSCallSite>, Rc<CSPath>, FuncId)>,
     ) {
         for (callsite, instance, callee_id) in new_call_instances {
-            if self.callback_contexts.contains(&callsite.func.cid) {
-                self.add_call_edge(callsite, &CSFuncId::new(callsite.func.cid, *callee_id));
-                continue;
-            }
             if let Some(callee_cid) =
                 self.ctx_strategy
                     .new_instance_call_context(callsite, Some(instance), *callee_id)
@@ -344,6 +336,9 @@ impl<'tcx, 'compilation, S: ContextStrategy> ContextSensitivePTA<'tcx, 'compilat
 
     fn add_call_edge(&mut self, callsite: &Rc<CSCallSite>, callee: &CSFuncId) {
         let caller = callsite.func;
+        if self.callback_contexts.contains(&caller.cid) {
+            self.callback_contexts.insert(callee.cid);
+        }
         if !self.call_bindings.insert((callsite.clone(), *callee)) {
             return;
         }
