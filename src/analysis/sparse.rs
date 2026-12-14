@@ -1,6 +1,7 @@
 use super::query::{BodyIndex, Guard, GuardProof, QueryBudget, QueryStop, ReadOutcome, RequestMode};
 use crate::trust::Trust;
 use rustc_abi::Size;
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::interpret::{AllocId, AllocRange, GlobalAlloc, Scalar};
 use rustc_middle::mir::{
@@ -76,11 +77,18 @@ impl Alternative<'_> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum FrameEntry {
+    Normal,
+    Shared,
+    UnresolvedScope,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Frame<'tcx> {
     pub instance: Instance<'tcx>,
     pub caller: Option<Point>,
     pub irq: bool,
-    pub unknown_entry: bool,
+    pub entry: FrameEntry,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -128,7 +136,7 @@ pub(super) struct Solver<'a, 'tcx> {
     frame_contexts: Vec<Option<Vec<usize>>>,
     frame_depth: Vec<usize>,
     frame_ids: HashMap<Frame<'tcx>, usize>,
-    context_frames: HashMap<(Instance<'tcx>, bool, bool, FrameContext), usize>,
+    context_frames: HashMap<(Instance<'tcx>, bool, FrameEntry, FrameContext), usize>,
     pub indexes: HashMap<(Instance<'tcx>, bool), Arc<BodyIndex<'tcx>>>,
     alias_object: Option<Object>,
     refinement_origin: Option<Point>,
@@ -196,7 +204,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
         while let Some(id) = ancestor {
             let previous = self.frames[id];
             if previous.instance == frame.instance && previous.irq == frame.irq
-                && previous.unknown_entry == frame.unknown_entry && self.frame_contexts[id] == contexts
+                && previous.entry == frame.entry && self.frame_contexts[id] == contexts
                 && previous.caller.map(|caller| (self.frames[caller.frame].instance, caller.location))
                     == frame.caller.map(|caller| (self.frames[caller.frame].instance, caller.location))
             {
@@ -208,7 +216,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
         }
         let context = contexts.as_ref().map_or_else(|| frame.caller.map_or(FrameContext::Root, FrameContext::Callsite),
             |contexts| FrameContext::Backend(contexts.clone(), frame.caller));
-        let context_key = (frame.instance, frame.irq, frame.unknown_entry, context);
+        let context_key = (frame.instance, frame.irq, frame.entry, context);
         if let Some(&id) = self.context_frames.get(&context_key) {
             if let Some(caller) = frame.caller {
                 self.flow_input(id, caller);
@@ -383,14 +391,13 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
         left: &[(usize, Guard)],
         right: &[(usize, Guard)],
     ) -> Result<Option<Vec<(usize, Guard)>>, QueryStop> {
-        use rustc_data_structures::fx::{FxHashMap as HashMap, FxHashSet as HashSet};
         self.budget
             .charge((left.len() + right.len()) * std::mem::size_of::<(usize, Guard)>())?;
         let scratch = self.budget.scratch;
         let answer = (|| {
         self.budget.reserve((left.len() + right.len())
             * std::mem::size_of::<((usize, Location, Option<mir::Local>, bool, bool, bool, Option<usize>), usize)>() * 4)?;
-        let mut positions: HashMap<_, usize> = HashMap::default();
+        let mut positions = FxHashMap::default();
         let mut result: Vec<(usize, Guard)> = Vec::new();
         for &(frame, guard) in left.iter().chain(right) {
             if guard.proof == GuardProof::Widened {
@@ -407,7 +414,8 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
             }
             let key = (frame, guard.branch, guard.index, guard.input, guard.phi,
                 guard.iteration.is_some(), guard.choice.map(|choice| choice.0));
-            if let Some(&ordinal) = positions.get(&key) {
+            let ordinal = *positions.entry(key).or_insert(result.len());
+            if ordinal < result.len() {
                 let previous = &mut result[ordinal].1;
                 if previous.successor != guard.successor || previous.choice != guard.choice || previous.iteration != guard.iteration {
                     return Ok(None);
@@ -418,11 +426,10 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                     || guard.proof == GuardProof::Unresolved && previous.proof == GuardProof::Pending
                 { previous.proof = guard.proof; }
             } else {
-                positions.insert(key, result.len());
                 result.push((frame, guard));
             }
         }
-        let iterations: HashSet<_> = result.iter().filter_map(|(frame, guard)|
+        let iterations: FxHashSet<_> = result.iter().filter_map(|(frame, guard)|
             guard.iteration.map(|_| (*frame, guard.branch))).collect();
         result.retain(|(frame, guard)| !(guard.proof == GuardProof::Widened && guard.phi
             && iterations.contains(&(*frame, guard.branch))));
@@ -448,14 +455,14 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
         &mut self,
         values: Vec<Alternative<'tcx>>,
     ) -> Result<Vec<Alternative<'tcx>>, QueryStop> {
-        use rustc_data_structures::fx::{FxHashMap as HashMap, FxHashSet as HashSet};
         let scratch = self.budget.scratch;
         let stored = self.flow.bytes;
         let answer = (|| {
         let limit = irq_check_rupta::limits::configuration().expect("validated analysis limits").alternatives;
         self.budget
             .charge(values.capacity() * std::mem::size_of::<Alternative<'tcx>>())?;
-        let mut seen = HashMap::default();
+        let singleton = values.len() <= 1;
+        let mut seen = FxHashMap::default();
         let mut result: Vec<Alternative<'tcx>> = Vec::new();
         for mut value in values {
             if value.guards.iter().any(|(frame, guard)| guard.input
@@ -463,12 +470,17 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                 let Some(guards) = self.merge(&value.guards, &[])? else { continue; };
                 value.guards = guards;
             }
+            if singleton {
+                result.push(value);
+                break;
+            }
             let mut identity = value.clone();
             for (_, guard) in &mut identity.guards {
                 if guard.proof != GuardProof::Widened { guard.proof = GuardProof::Pending; }
             }
-            if let Some(&ordinal) = seen.get(&identity) {
-                let previous: &mut Alternative<'tcx> = &mut result[ordinal];
+            let ordinal = *seen.entry(identity).or_insert(result.len());
+            if ordinal < result.len() {
+                let previous = &mut result[ordinal];
                 for ((_, previous), (_, next)) in previous.guards.iter_mut().zip(&value.guards) {
                     if next.proof == GuardProof::Established
                         || next.proof == GuardProof::Predicate && matches!(previous.proof, GuardProof::Pending | GuardProof::Unresolved)
@@ -476,7 +488,6 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                     { previous.proof = next.proof; }
                 }
             } else {
-                seen.insert(identity, result.len());
                 result.push(value);
             }
         }
@@ -485,7 +496,8 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
             self.budget.scratch = scratch.saturating_add(self.flow.bytes.saturating_sub(stored));
             self.budget.reserve(result.capacity() * std::mem::size_of::<Alternative<'tcx>>() * 4
                 + result.iter().map(|value| value.guards.capacity() * std::mem::size_of::<(usize, Guard)>() * 4).sum::<usize>())?;
-            let distinct: HashSet<_> = result.iter().map(|value| value.value).collect();
+            if result.len() <= 1 { break; }
+            let distinct: FxHashSet<_> = result.iter().map(|value| value.value).collect();
             if distinct.len() == result.len() && !result.iter().any(|value| matches!(value.value, Value::Unknown(_))) {
                 if result.len() > limit {
                     self.budget.record_limit(QueryStop::AlternativeLimit, "value alternatives", result.len(), limit);
@@ -493,7 +505,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                 }
                 break;
             }
-            let mut remove = HashSet::default();
+            let mut remove = FxHashSet::default();
             let guard_key = |&(frame, guard): &(usize, Guard)| (
                 frame, guard.branch.block, guard.branch.statement_index, guard.successor,
                 guard.index, guard.input, guard.phi, guard.iteration, guard.choice,
@@ -560,7 +572,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                 }
                 break;
             }
-            let mut branches = HashMap::<_, Vec<_>>::default();
+            let mut branches = FxHashMap::<_, Vec<_>>::default();
             for &(frame, guard) in result.iter().flat_map(|value| &value.guards) {
                 if guard.proof == GuardProof::Widened || guard.index.is_some()
                     || guard.input || guard.phi || guard.choice.is_some()
@@ -579,13 +591,11 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                 else {
                     continue;
                 };
-                let can_reduce = targets.all_targets().iter().all(|target| observed.contains(target));
-                let expected: HashSet<_> = targets.all_targets().iter().copied().collect();
-                let mut groups: HashMap<_, (HashSet<mir::BasicBlock>, Vec<usize>)> = HashMap::default();
+                if !targets.all_targets().iter().all(|target| observed.contains(target)) { continue; }
+                let mut groups: FxHashMap<_, (FxHashSet<mir::BasicBlock>, Vec<usize>)> = FxHashMap::default();
                 for (ordinal, value) in result.iter().enumerate() {
                     self.budget
                         .charge(value.guards.len() * std::mem::size_of::<(usize, Guard)>())?;
-                    if !can_reduce { continue; }
                     if let Some((_, guard)) = value.guards.iter().find(|(owner, guard)| {
                         guard.proof != GuardProof::Widened && *owner == frame && guard.branch == branch && guard.index.is_none() && !guard.input && !guard.phi && guard.choice.is_none()
                     }) {
@@ -609,9 +619,9 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                 }
                 if let Some(((value, guards), (_, ordinals))) = groups
                     .into_iter()
-                    .find(|(_, (actual, _))| expected.is_subset(actual))
+                    .find(|(_, (actual, _))| targets.all_targets().iter().all(|target| actual.contains(target)))
                 {
-                    let removed: HashSet<_> = ordinals.into_iter().collect();
+                    let removed: FxHashSet<_> = ordinals.into_iter().collect();
                     result = result
                         .into_iter()
                         .enumerate()
@@ -3146,7 +3156,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                     instance,
                     caller: Some(point),
                     irq: self.frames[point.frame].irq,
-                    unknown_entry: false,
+                    entry: FrameEntry::Normal,
                 });
                 self.with_input(child, point, |solver| {
                 let child_index = solver.index(child)?;
@@ -3979,7 +3989,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                     instance,
                     caller: Some(point),
                     irq: self.frames[point.frame].irq,
-                    unknown_entry: false,
+                    entry: FrameEntry::Normal,
                 });
                 self.with_input(child, point, |solver| {
                 let child_index = solver.index(child)?;

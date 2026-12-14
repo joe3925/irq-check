@@ -73,8 +73,8 @@ fn irq_bool(tcx: TyCtxt<'_>, instance: Instance<'_>) -> Option<bool> {
 }
 
 fn forbidden(tcx: TyCtxt<'_>, instance: Instance<'_>) -> Option<String> {
-    let path = tcx.def_path_str(instance.def_id());
     if marked(tcx, instance.def_id(), "forbidden") {
+        let path = tcx.def_path_str(instance.def_id());
         return Some(format!("{path} is marked irq::forbidden"));
     }
     if tcx
@@ -84,6 +84,7 @@ fn forbidden(tcx: TyCtxt<'_>, instance: Instance<'_>) -> Option<String> {
                 .is_some_and(|method| marked(tcx, method, "forbidden"))
         })
     {
+        let path = tcx.def_path_str(instance.def_id());
         return Some(format!("{path} implements a method marked irq::forbidden"));
     }
     None

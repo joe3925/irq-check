@@ -8,8 +8,9 @@ use rustc_middle::mir::{self, Location, TerminatorKind};
 use rustc_middle::ty::{self, Instance, InstanceKind, TyCtxt, TypingEnv};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Instant;
 use query::{Guard, QueryStop, ReadOutcome, RequestMode};
-use sparse::{Alternative, Frame, Point, Solver, Value};
+use sparse::{Alternative, Frame, FrameEntry, Point, Solver, Value};
 
 #[derive(Clone, Eq, PartialEq)]
 struct QueryCase {
@@ -239,6 +240,9 @@ impl<'tcx> Analysis<'tcx> {
                     }
                     if !visited.insert(visit) { continue; }
                     if crate::forbidden(tcx, current.instance).is_some() && (path_proven || !permission && !trusted) {
+                        if crate::reporting::configuration().stats {
+                            eprintln!("irq-check: return proof required for forbidden target {}", current.instance);
+                        }
                         refine = true;
                         break;
                     }
@@ -246,7 +250,13 @@ impl<'tcx> Analysis<'tcx> {
                         let permission = permission || edge.allow_incomplete && edge.site.is_some();
                         if let Some(target) = edge.target {
                             pending.push((target, permission, path_proven && edge.path_proven, edge.trusted && edge.site.is_some()));
-                        } else if !edge.trusted && !permission { refine = true; break; }
+                        } else if !edge.trusted && !permission {
+                            if crate::reporting::configuration().stats {
+                                eprintln!("irq-check: return proof required in {} at {:?} for {}", current.instance, edge.span, edge.detail);
+                            }
+                            refine = true;
+                            break;
+                        }
                     }
                     if refine { break; }
                 }
@@ -336,7 +346,7 @@ impl<'tcx> Analysis<'tcx> {
         let mut diagnostic_widened = 0usize;
         let mut call_orders = HashMap::new();
         for &instance in roots {
-            let context = solver.frame(Frame { instance, caller: None, irq: true, unknown_entry: false });
+            let context = solver.frame(Frame { instance, caller: None, irq: true, entry: FrameEntry::Normal });
             if let Some(value) = witness_value { solver.root_scalar_witness.insert(context, value); }
             output.roots.insert(instance, Node { instance, context });
             queue.push_back((context, Vec::<(usize, Guard)>::new(), 0, None::<QueryContinuation>));
@@ -479,6 +489,7 @@ impl<'tcx> Analysis<'tcx> {
                     *output.covered_calls.entry((instance, location, proof)).or_default() += 1;
                     continue;
                 }
+                let query_start = crate::reporting::configuration().stats.then(Instant::now);
                 solver.begin_query(limits.query_steps);
                 let mut attempts = 0;
                 let mut cases = 0usize;
@@ -497,7 +508,7 @@ impl<'tcx> Analysis<'tcx> {
                     query.pending
                 } else {
                     queries += 1;
-                    if crate::reporting::configuration().stats && queries % 10000 == 0 {
+                    if query_start.is_some() && queries % 1000 == 0 {
                         eprintln!("irq-check: IRQ progress root={} queries={queries} transfers={transfers} revisions={} returning_exclusions={refine_returning_exclusions}", roots[0], solver.flow.generation);
                     }
                     let indexes = inherited.iter().filter_map(|(frame, guard)| guard.index.map(|local| {
@@ -682,6 +693,9 @@ impl<'tcx> Analysis<'tcx> {
                     solver.conservative_targets(point, limits.query_steps - fallback_steps)
                 } else { Err(QueryStop::Unsupported) };
                 let fallback_used = solver.budget.steps.saturating_sub(precise_steps);
+                if let Some(start) = query_start && start.elapsed().as_secs() >= 1 {
+                    eprintln!("irq-check: slow query caller={instance} location={location:?} kind={kind} steps={precise_steps} fallback={fallback_used} seconds={:.3}", start.elapsed().as_secs_f64());
+                }
                 fallback_steps += fallback_used;
                 transfers += precise_steps.saturating_sub(starting_steps) + fallback_used;
                 solver.budget.steps = precise_steps;
@@ -838,27 +852,34 @@ impl<'tcx> Analysis<'tcx> {
                         || !irq_check_rupta::util::type_util::has_instance_mir(tcx, target.def));
                     let dependent = !leaf || !binding_independent.contains(&target);
                     let registered = diagnostic_inputs.get(&target).and_then(|inputs| inputs.get(&point)).copied();
+                    let unresolved_scope = solver.frames[frame].entry == FrameEntry::UnresolvedScope
+                        || allow_incomplete && !conditional && !value.path_proven();
                     let widened = !leaf && !opaque && !diagnostic_independent.contains(&target)
-                        && registered.is_none() && diagnostic_inputs.get(&target)
-                            .is_some_and(|inputs| inputs.len() >= limits.alternatives.clamp(1, 16));
+                        && registered.is_none() && (unresolved_scope || diagnostic_inputs.get(&target)
+                            .is_some_and(|inputs| inputs.len() >= limits.alternatives.clamp(1, 16)));
                     let shared = !leaf && !opaque && (diagnostic_independent.contains(&target) || widened);
                     let context = if shared {
-                        if let Some(&context) = diagnostic_frames.get(&target) {
+                        let entry = if unresolved_scope { FrameEntry::UnresolvedScope } else { FrameEntry::Shared };
+                        if let Some(&context) = diagnostic_frames.get(&(target, entry)) {
                             diagnostic_reuse += 1;
                             context
                         } else {
-                            let context = solver.frame(Frame { instance: target, caller: None, irq: true, unknown_entry: true });
-                            diagnostic_frames.insert(target, context);
+                            let context = solver.frame(Frame { instance: target, caller: None, irq: true, entry });
+                            diagnostic_frames.insert((target, entry), context);
                             context
                         }
                     } else if let Some(context) = registered { context } else {
-                        let context = solver.frame(Frame { instance: target, caller: (dependent || opaque).then_some(point), irq: true, unknown_entry: false });
+                        let context = solver.frame(Frame { instance: target, caller: (dependent || opaque).then_some(point), irq: true, entry: FrameEntry::Normal });
                         if !leaf && !opaque { diagnostic_inputs.entry(target).or_default().insert(point, context); }
                         context
                     };
                     if widened {
                         diagnostic_widened += 1;
-                        uncertainty.push((span.source_callsite(), "caller inputs were discarded at this call because the function reached its retained-caller limit"));
+                        uncertainty.push((span.source_callsite(), if unresolved_scope {
+                            "this unresolved path uses a shared diagnostic context within allow_incomplete"
+                        } else {
+                            "caller inputs were discarded at this call because the function reached its retained-caller limit"
+                        }));
                     }
                     let node = Node { instance: target, context };
                     if conditional { target_obligations.get_mut(&id).unwrap().1.insert(node); }
@@ -937,6 +958,9 @@ impl<'tcx> Analysis<'tcx> {
             if output.incomplete || output.diagnostic_cutoff { break; }
         }
         if output.incomplete || output.diagnostic_cutoff || generation == solver.flow.generation { break; }
+        if crate::reporting::configuration().stats {
+            eprintln!("irq-check: revisiting roots={} queries={queries} frames={} old_revision={generation} revision={}", roots.len(), solver.frames.len(), solver.flow.generation);
+        }
         generation = solver.flow.generation;
         output.graph.clear();
         output.sites.clear();

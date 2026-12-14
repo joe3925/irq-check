@@ -18,7 +18,7 @@ static CONFIG: OnceLock<Result<Limits, String>> = OnceLock::new();
 pub fn configuration() -> Result<Limits, String> {
     CONFIG.get_or_init(|| {
         let available = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
-        let mut values = [10240usize, 7200, 100000, available, 1000, 32, 256, 16, 256];
+        let mut values = [10240usize, 7200, 1_000_000, available, 1000, 160, 256, 16, 256];
         let mut explicit_memory = false;
         for (index, name) in ["IRQ_CHECK_MEMORY_MIB", "IRQ_CHECK_TIMEOUT_SECONDS", "IRQ_CHECK_QUERY_STEPS", "IRQ_CHECK_WORKERS", "IRQ_CHECK_SCALAR_STEPS", "IRQ_CHECK_ALTERNATIVES", "IRQ_CHECK_CALL_DEPTH", "IRQ_CHECK_FUNCTION_SCRATCH_MIB", "IRQ_CHECK_QUERY_SCRATCH_MIB"].iter().enumerate() {
             match std::env::var(name) {

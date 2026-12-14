@@ -626,10 +626,13 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
 
     pub(crate) fn begin_query(&mut self, limit: usize) {
         self.impacts.stopped.clear();
-        self.controls.stopped_conditions.retain(|key, _| key.generation == self.flow.generation);
-        self.controls.stopped_bytes = self.controls.stopped_conditions.keys().map(|key|
-            std::mem::size_of::<(super::control::ConditionKey, (Point, QueryStop))>() * 4
-                + (key.choices.len() + key.inputs.len() + key.witnesses.len() + key.loop_entries.len()) * 64).sum();
+        if self.controls.stopped_generation != self.flow.generation {
+            self.controls.stopped_conditions.retain(|key, _| key.generation == self.flow.generation);
+            self.controls.stopped_bytes = self.controls.stopped_conditions.keys().map(|key|
+                std::mem::size_of::<(super::control::ConditionKey, (Point, QueryStop))>() * 4
+                    + (key.choices.len() + key.inputs.len() + key.witnesses.len() + key.loop_entries.len()) * 64).sum();
+            self.controls.stopped_generation = self.flow.generation;
+        }
         self.controls.last_stop = None;
         self.controls.dependency_stop = None;
         self.controls.causes.clear();
@@ -648,35 +651,50 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
         assert!(self.flow.active.is_none());
         self.flow.diagnostic_root = None;
         self.flow.diagnostic_stop = None;
-        let mut invalid: HashSet<_> = self.flow.demands.iter().enumerate().filter_map(|(id, demand)| {
-            (demand.state != DemandState::Complete
+        let mut invalid = vec![false; self.flow.demands.len()];
+        let mut pending = Vec::new();
+        for (id, demand) in self.flow.demands.iter().enumerate() {
+            if demand.state != DemandState::Complete
                 || demand.key.generation != self.flow.generation
                 || demand.key.control_epoch != self.controls.epoch
                 || demand.key.loop_entries != self.loop_entries
                 || demand.key.cut_recursive_returns != self.cut_recursive_returns
-                || demand.key.choices.iter().any(|(key, value)| self.index_choices.get(key) != Some(value))).then_some(id)
-        }).collect();
-        let mut pending: Vec<_> = invalid.iter().copied().collect();
-        while let Some(id) = pending.pop() {
-            for &user in &self.flow.demands[id].users {
-                if invalid.insert(user) { pending.push(user); }
+                || demand.key.choices.iter().any(|(key, value)| self.index_choices.get(key) != Some(value))
+            {
+                invalid[id] = true;
+                pending.push(id);
             }
         }
-        if !invalid.is_empty() {
-            let mut remap = HashMap::new();
-            let mut retained = Vec::new();
+        if pending.is_empty() { return; }
+        let mut count = 0;
+        while let Some(id) = pending.pop() {
+            count += 1;
+            for &user in &self.flow.demands[id].users {
+                if !invalid[user] {
+                    invalid[user] = true;
+                    pending.push(user);
+                }
+            }
+        }
+        self.flow.queued.clear();
+        self.flow.ids.clear();
+        self.flow.bytes = 0;
+        self.flow.function_bytes.clear();
+        if count == invalid.len() {
+            self.flow.demands.clear();
+            self.flow.loss_origins.clear();
+        } else {
+            let mut remap = vec![None; invalid.len()];
+            let mut retained = Vec::with_capacity(invalid.len() - count);
             for (id, demand) in self.flow.demands.drain(..).enumerate() {
-                if !invalid.contains(&id) {
-                    remap.insert(id, retained.len());
+                if !invalid[id] {
+                    remap[id] = Some(retained.len());
                     retained.push(demand);
                 }
             }
-            self.flow.ids.clear();
-            self.flow.bytes = 0;
-            self.flow.function_bytes.clear();
             for (id, demand) in retained.iter_mut().enumerate() {
-                demand.inputs = demand.inputs.iter().filter_map(|id| remap.get(id).copied()).collect();
-                demand.users = demand.users.iter().filter_map(|id| remap.get(id).copied()).collect();
+                demand.inputs = demand.inputs.iter().filter_map(|&id| remap[id]).collect();
+                demand.users = demand.users.iter().filter_map(|&id| remap[id]).collect();
                 let bytes = std::mem::size_of::<Demand<'tcx>>() * 2
                     + demand.key.choices.len() * std::mem::size_of::<((Point, mir::Local), u128)>() * 2
                     + demand.key.loop_entries.len() * std::mem::size_of::<Point>() * 2
@@ -695,8 +713,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
             }
             self.flow.demands = retained;
             self.flow.loss_origins = self.flow.loss_origins.drain().filter_map(|(id, origin)|
-                remap.get(&id).map(|&id| (id, origin))).collect();
-            self.flow.queued.clear();
+                remap[id].map(|id| (id, origin))).collect();
         }
     }
 
@@ -736,6 +753,10 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
         }
         if previous == 0 && changed.is_empty() { return; }
         self.flow.generation += 1;
+        if crate::reporting::configuration().stats && self.flow.generation <= 64 {
+            eprintln!("irq-check: revision={} caller={} frame={} location={:?} target={} frame={frame} inputs={previous} changed={}",
+                self.flow.generation, self.frames[caller.frame].instance, caller.frame, caller.location, self.frames[frame].instance, changed.len());
+        }
         let mut affected = Vec::new();
         for (id, demand) in self.flow.demands.iter().enumerate() {
             if demand.key.point.frame == frame && demand.key.point.location == Location::START
@@ -1182,11 +1203,11 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                 }
                 let mut result = Vec::new();
                 if callers.is_empty() || self.flow.roots.contains(&point.frame) {
-                    if frame.unknown_entry {
+                    if frame.entry != FrameEntry::Normal {
                         self.record_value_loss(point, "the caller inputs are not retained in this function summary",
                             "the shared function summary has no caller inputs");
                     }
-                    result.extend(if frame.unknown_entry {
+                    result.extend(if frame.entry != FrameEntry::Normal {
                         vec![Alternative {
                             value: Value::Unknown("the caller inputs are not retained in this function summary"),
                             guards: Vec::new(),
@@ -1406,7 +1427,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                     });
                     continue;
                 }
-                let source = self.frame(Frame { instance, caller: None, irq: false, unknown_entry: false });
+                let source = self.frame(Frame { instance, caller: None, irq: false, entry: FrameEntry::Normal });
                 let source_index = self.index(source)?;
                 for &block in &source_index.reachable {
                     let at = Point { frame: source, location: Location {

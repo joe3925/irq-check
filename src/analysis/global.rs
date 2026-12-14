@@ -1,3 +1,4 @@
+use super::sparse::FrameEntry;
 use crate::trust::Trust;
 use irq_check_rupta::graph::pag::PAGPath;
 use irq_check_rupta::mir::function::GenericArgE;
@@ -2448,7 +2449,7 @@ impl<'tcx> GlobalPointers<'tcx> {
                                 instance,
                                 caller: None,
                                 irq: true,
-                                unknown_entry: true,
+                                entry: FrameEntry::Shared,
                             });
                             summary_solver.begin_query(4096);
                             summary_solver.index_choices.clear();

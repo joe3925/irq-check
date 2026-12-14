@@ -34,6 +34,7 @@ pub(super) struct ConditionKey {
 #[derive(Default)]
 pub(crate) struct ControlCache<'tcx> {
     pub(super) stopped_conditions: HashMap<ConditionKey, (Point, QueryStop)>,
+    pub(super) stopped_generation: usize,
     pub(super) stopped_bytes: usize,
     pub(crate) condition_hits: usize,
     templates: HashMap<(Instance<'tcx>, bool, Box<[mir::BasicBlock]>, Box<[(Location, u128)]>, bool), Arc<[Vec<ControlPath>]>>,
@@ -66,6 +67,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
         if let Some(&normal) = self.effects.normal.get(&root) { return Ok(normal); }
         let scratch = self.budget.scratch;
         let mut graph = HashMap::<_, (bool, HashSet<_>)>::new();
+        let mut retained = 0usize;
         let mut queue = VecDeque::from([root]);
         let limits = irq_check_rupta::limits::configuration().expect("validated analysis limits");
         let answer = (|| {
@@ -77,12 +79,14 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                         && super::super::intrinsic_effect(self.tcx, instance) != super::super::IntrinsicEffect::Unknown
                         && !self.tcx.fn_sig(instance.def_id()).instantiate(self.tcx, instance.args).skip_binder().output().is_never();
                     graph.insert(key, (normal, HashSet::new()));
+                    retained += 256;
                     continue;
                 }
                 if self.tcx.is_foreign_item(instance.def_id())
                     || matches!(instance.def, InstanceKind::LlvmIntrinsic(_) | InstanceKind::Virtual(..))
                     || !irq_check_rupta::util::type_util::has_instance_mir(self.tcx, instance.def) {
                     graph.insert(key, (false, HashSet::new()));
+                    retained += 256;
                     continue;
                 }
                 let index = if let Some(index) = self.indexes.get(&key) { index.clone() } else {
@@ -94,7 +98,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                 let bytes = body.basic_blocks.len().saturating_mul(128);
                 if bytes > limits.function_scratch_mib * 1024 * 1024 { return Err(QueryStop::ScratchLimit); }
                 self.budget.scratch = scratch;
-                self.budget.reserve(bytes.saturating_add(graph.values().map(|(_, dependencies)| 256 + dependencies.len() * 128).sum::<usize>()))?;
+                self.budget.reserve(bytes.saturating_add(retained))?;
                 let tcx = self.tcx;
                 let normalize = |ty| instance.instantiate_mir_and_normalize_erasing_regions(tcx,
                     TypingEnv::fully_monomorphized(), EarlyBinder::bind(tcx, ty));
@@ -261,10 +265,8 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                 }
                 if supported { queue.extend(dependencies.iter().copied()); }
                 else { dependencies.clear(); }
+                retained += 256 + dependencies.len() * 128;
                 graph.insert(key, (supported, dependencies));
-                let bytes = body.basic_blocks.len().saturating_mul(128);
-                if bytes > limits.function_scratch_mib * 1024 * 1024 { return Err(QueryStop::ScratchLimit); }
-                let retained = graph.values().map(|(_, dependencies)| 256 + dependencies.len() * 128).sum::<usize>();
                 if retained > self.cache_limit / 32 { return Err(QueryStop::RefinementLimit); }
                 self.budget.scratch = scratch;
                 self.budget.reserve(bytes.saturating_add(retained))?;
@@ -712,7 +714,7 @@ impl<'a, 'tcx> Solver<'a, 'tcx> {
                             returns.push(Alternative { value: Value::Bits(1), guards: target.guards });
                             continue;
                         }
-                        let child = self.frame(Frame { instance, caller: Some(caller), irq: frame.irq, unknown_entry: false });
+                        let child = self.frame(Frame { instance, caller: Some(caller), irq: frame.irq, entry: FrameEntry::Normal });
                         let returned = self.with_input(child, caller, |solver| {
                             let child_index = solver.index(child)?;
                             let mut returned = Vec::new();

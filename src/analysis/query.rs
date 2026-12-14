@@ -81,7 +81,9 @@ impl QueryBudget {
     }
 
     pub fn charge(&mut self, bytes: usize) -> Result<(), QueryStop> {
-        if !irq_check_rupta::limits::checkpoint() {
+        if irq_check_rupta::limits::stop_reason().is_some()
+            || self.steps.is_multiple_of(256) && !irq_check_rupta::limits::checkpoint()
+        {
             return Err(QueryStop::ProcessLimit);
         }
         if self.steps >= self.limit {
